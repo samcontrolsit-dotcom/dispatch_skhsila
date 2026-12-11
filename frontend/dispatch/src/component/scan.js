@@ -983,13 +983,22 @@
 // }
 
 // export default App;
+
+
+
+
+
+
 import React, { useState, useRef, useEffect, useMemo } from "react";
 import "./Scan.css";
 import logo from "../images/logo.png";
 import images from "../images/machine.png";
 
+const API_URL = "http://127.0.0.1:8000";
+const STORAGE_KEY = "selectedPart";
+
 /* =====================================================
-   BEEP SOUND (Web Audio — no extra files needed)
+   BEEP SOUND
 ===================================================== */
 let audioCtx = null;
 function playSound(type) {
@@ -997,42 +1006,35 @@ function playSound(type) {
     if (!audioCtx) {
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     }
-
     if (type === "ok") {
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
+      osc.connect(gain); gain.connect(audioCtx.destination);
       osc.frequency.value = 880;
       osc.type = "sine";
       gain.gain.setValueAtTime(0.14, audioCtx.currentTime);
       gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.15);
-      osc.start();
-      osc.stop(audioCtx.currentTime + 0.15);
+      osc.start(); osc.stop(audioCtx.currentTime + 0.15);
     } else if (type === "ng") {
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
+      osc.connect(gain); gain.connect(audioCtx.destination);
       osc.frequency.value = 220;
       osc.type = "square";
       gain.gain.setValueAtTime(0.18, audioCtx.currentTime);
       gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.35);
-      osc.start();
-      osc.stop(audioCtx.currentTime + 0.35);
+      osc.start(); osc.stop(audioCtx.currentTime + 0.35);
     } else if (type === "complete") {
       [523.25, 659.25, 783.99].forEach((f, i) => {
         const o = audioCtx.createOscillator();
         const g = audioCtx.createGain();
-        o.connect(g);
-        g.connect(audioCtx.destination);
+        o.connect(g); g.connect(audioCtx.destination);
         o.frequency.value = f;
         o.type = "sine";
         const t = audioCtx.currentTime + i * 0.12;
         g.gain.setValueAtTime(0.16, t);
         g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
-        o.start(t);
-        o.stop(t + 0.25);
+        o.start(t); o.stop(t + 0.25);
       });
     }
   } catch (e) {
@@ -1063,9 +1065,7 @@ function ProgressRing({ current, target }) {
         <circle className="bg-circle" cx={size / 2} cy={size / 2} r={radius} />
         <circle
           className="fg-circle"
-          cx={size / 2}
-          cy={size / 2}
-          r={radius}
+          cx={size / 2} cy={size / 2} r={radius}
           strokeDasharray={circumference}
           strokeDashoffset={offset}
         />
@@ -1082,19 +1082,22 @@ function ProgressRing({ current, target }) {
    MAIN APP
 ===================================================== */
 function App() {
-  // ---------- EXISTING STATES ----------
   const [status, setStatus] = useState("SCAN");
   const [masterData, setMasterData] = useState(null);
   const [scans, setScans] = useState([]);
   const [alertMsg, setAlertMsg] = useState("");
 
-  // ---------- NEW UI-ONLY STATE ----------
   const [flash, setFlash] = useState(null);
   const [completeModal, setCompleteModal] = useState(false);
   const [countdown, setCountdown] = useState(3);
   const flashTimer = useRef(null);
 
-  // ---------- COUNTS ----------
+  const [partOptions, setPartOptions] = useState([]);
+  const [selectedPart, setSelectedPart] = useState(
+    () => localStorage.getItem(STORAGE_KEY) || ""
+  );
+  const [optionsLoading, setOptionsLoading] = useState(false);
+
   const scannedCount = useMemo(
     () => scans.filter((s) => s.result === "OK").length,
     [scans]
@@ -1105,109 +1108,196 @@ function App() {
   );
   const remainingQty = masterData ? masterData.qty - scannedCount : 0;
 
-  // ---------- REFS ----------
   const inputRef = useRef(null);
   const scanBoxRef = useRef(null);
   const scanTimerRef = useRef(null);
   const processingRef = useRef(false);
+  const interactingRef = useRef(false);
 
-  /* ---------- FLASH HELPER ---------- */
+  useEffect(() => {
+    if (selectedPart) {
+      localStorage.setItem(STORAGE_KEY, selectedPart);
+    } else {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+  }, [selectedPart]);
+
+  useEffect(() => {
+    const fetchParts = async () => {
+      setOptionsLoading(true);
+      try {
+        const res = await fetch(`${API_URL}/part-options`);
+        const data = await res.json();
+        if (data.success) {
+          setPartOptions(data.parts || []);
+          const saved = localStorage.getItem(STORAGE_KEY);
+          if (saved && !(data.parts || []).includes(saved)) {
+            setSelectedPart("");
+            localStorage.removeItem(STORAGE_KEY);
+          }
+        }
+      } catch (err) {
+        console.error("Cannot load part options:", err);
+      } finally {
+        setOptionsLoading(false);
+      }
+    };
+    fetchParts();
+  }, []);
+
   const triggerFlash = (type) => {
     setFlash(type);
     if (flashTimer.current) clearTimeout(flashTimer.current);
     flashTimer.current = setTimeout(() => setFlash(null), 500);
   };
 
-  /* ---------- INITIAL FOCUS ---------- */
   useEffect(() => {
     if (inputRef.current) inputRef.current.focus();
   }, []);
 
-  /* ---------- KEEP SCANNER INPUT FOCUSED ---------- */
   useEffect(() => {
-    const focusScanner = () => {
+    const focusScanner = (e) => {
+      const target = e?.target;
+      if (target) {
+        const isDropdown =
+          target.closest?.(".part-selector") ||
+          target.closest?.(".part-select") ||
+          target.tagName === "SELECT" ||
+          target.tagName === "OPTION";
+        if (isDropdown) {
+          interactingRef.current = true;
+          return;
+        }
+      }
       if (inputRef.current && !processingRef.current) {
         inputRef.current.focus();
+        interactingRef.current = false;
       }
     };
+
+    const onMouseDown = (e) => {
+      const t = e.target;
+      if (
+        t?.closest?.(".part-selector") ||
+        t?.tagName === "SELECT" ||
+        t?.tagName === "OPTION"
+      ) {
+        interactingRef.current = true;
+      }
+    };
+    const onMouseUp = () => {
+      setTimeout(() => {
+        interactingRef.current = false;
+      }, 200);
+    };
+
     window.addEventListener("click", focusScanner);
-    return () => window.removeEventListener("click", focusScanner);
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("mouseup", onMouseUp);
+
+    return () => {
+      window.removeEventListener("click", focusScanner);
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("mouseup", onMouseUp);
+    };
   }, []);
 
-  /* ---------- FOCUS FUNCTION ---------- */
   const focusInput = () => {
     setTimeout(() => {
+      if (interactingRef.current) return;
       if (inputRef.current) inputRef.current.focus();
     }, 100);
   };
 
-  /* ---------- SCANNER INPUT (500ms stop detection) ---------- */
   const handleScannerInput = (e) => {
     const value = e.target.value;
-
     if (value.length > 0) {
       if (scanBoxRef.current) scanBoxRef.current.classList.add("active");
       if (!masterData) setStatus("SCANNING");
     }
-
     clearTimeout(scanTimerRef.current);
-
     scanTimerRef.current = setTimeout(() => {
       const completeBarcode = value.trim();
-
       if (completeBarcode.length === 0) {
         if (inputRef.current) inputRef.current.value = "";
         if (scanBoxRef.current) scanBoxRef.current.classList.remove("active");
         focusInput();
         return;
       }
-
       processScan(completeBarcode);
     }, 500);
   };
 
-  /* ---------- KEYDOWN — block Enter ---------- */
   const handleKeyDown = (e) => {
     if (e.key === "Enter") e.preventDefault();
   };
 
-  /* ---------- MAIN SCAN FUNCTION ---------- */
   const processScan = async (value) => {
     if (processingRef.current) return;
     processingRef.current = true;
 
     try {
       const barcode = value.replace(/\r/g, "").trim();
-
-      console.log("Sending COMPLETE barcode to Python:", barcode);
-      console.log("Length:", barcode.length);
+      console.log("Barcode:", barcode, "| len:", barcode.length);
 
       let url = "";
 
       if (!masterData) {
-        url = `http://127.0.0.1:8000/scan-master?barcode=${encodeURIComponent(
-          barcode
-        )}`;
+        if (!selectedPart) {
+          playSound("ng");
+          triggerFlash("ng");
+          setAlertMsg(
+            "❌ Dropdown se Part No select karein / Please select Part No from dropdown"
+          );
+          setTimeout(() => setAlertMsg(""), 2500);
+          return;
+        }
+        url = `${API_URL}/scan-master?barcode=${encodeURIComponent(barcode)}&selected_part=${encodeURIComponent(selectedPart)}`;
       } else {
-        url = `http://127.0.0.1:8000/scan-part?barcode=${encodeURIComponent(
-          barcode
-        )}`;
+        url = `${API_URL}/scan-part?barcode=${encodeURIComponent(barcode)}`;
       }
-
-      console.log("API:", url);
 
       const res = await fetch(url);
       const data = await res.json();
+      console.log("Response:", data);
 
-      console.log("Python Response:", data);
-
-      /* ---------- MASTER SCAN ---------- */
       if (!masterData) {
         if (data.error === "BIN already exists") {
           playSound("ng");
           triggerFlash("ng");
-          setAlertMsg("⚠️ BIN already scanned!");
-          setTimeout(() => window.location.reload(), 3000);
+          setAlertMsg(
+            "⚠️ Ye BIN pehle scan ho chuka hai / BIN already scanned!"
+          );
+          setMasterData(null);
+          setScans([]);
+          setStatus("SCAN");
+          setTimeout(() => setAlertMsg(""), 3000);
+          focusInput();
+          return;
+        }
+
+        if (data.reason === "PART_MISMATCH_MSIL") {
+          playSound("ng");
+          triggerFlash("ng");
+          setStatus("NG");
+          setAlertMsg(
+            `❌ Galat MSIL Tag / Different MSIL Tag — ` +
+            `selected "${data.selected_part}" but scanned "${data.scanned_part}"`
+          );
+          setTimeout(() => {
+            setAlertMsg("");
+            setStatus("SCAN");
+          }, 5000);
+          return;
+        }
+
+        if (data.reason === "NO_PART_SELECTED") {
+          playSound("ng");
+          triggerFlash("ng");
+          setAlertMsg(
+            "❌ Dropdown se Part No select karein / Please select Part No"
+          );
+          setTimeout(() => setAlertMsg(""), 2500);
           return;
         }
 
@@ -1215,7 +1305,9 @@ function App() {
           playSound("ng");
           triggerFlash("ng");
           setStatus("NG");
-          setAlertMsg(data.error || "❌ Invalid Master Barcode");
+          setAlertMsg(
+            data.error || "❌ Invalid Master Barcode / Galat Master Barcode"
+          );
           setTimeout(() => {
             setAlertMsg("");
             setStatus("SCAN");
@@ -1227,33 +1319,39 @@ function App() {
         triggerFlash("ok");
         setMasterData(data);
         setStatus("MASTER_SET");
-
         setTimeout(() => {
           setStatus("SCAN_PART");
           focusInput();
         }, 2000);
-      }
-
-      /* ---------- PART SCAN ---------- */
-      else {
+      } else {
         const result = data.result === "OK" ? "OK" : "NG";
 
         if (result === "NG") {
           playSound("ng");
           triggerFlash("ng");
 
-          let msg = "❌ Invalid Scan";
-          if (data.reason === "Duplicate") msg = "⚠️ Duplicate Part!";
-          else if (data.reason === "Part Mismatch") msg = "❌ Wrong Part!";
+          let msg = "❌ Invalid Scan / Galat Scan";
+
+          if (data.reason === "Duplicate") {
+            const dupSerial = data.duplicate_serial || data.serial_no || "";
+            const dupInfo = data.duplicate_info || "";
+            if (dupInfo) {
+              msg = `⚠️ Serial "${dupSerial}" pehle scan ho chuka hai / Serial already scanned — ${dupInfo}`;
+            } else {
+              msg = `⚠️ Serial "${dupSerial}" pehle scan ho chuka hai / Serial already scanned`;
+            }
+          } else if (data.reason === "Part Mismatch") {
+            const expected = data.expected_part || masterData.allowed_scan_part || masterData.part;
+            msg = `❌ Wrong Part / Galat Part — expected "${expected}"`;
+          }
 
           setAlertMsg(msg);
-          setTimeout(() => setAlertMsg(""), 2000);
+          setTimeout(() => setAlertMsg(""), 5000);
         } else {
           playSound("ok");
           triggerFlash("ok");
         }
 
-        /* -------- BIN COMPLETE -------- */
         if (data.bin_complete) {
           playSound("complete");
           triggerFlash("complete");
@@ -1279,11 +1377,11 @@ function App() {
           setStatus(result);
         }
 
-        /* -------- ADD SCAN -------- */
         setScans((prev) => [
           {
             time: new Date().toLocaleTimeString(),
             part: data.part || masterData.part,
+            serial: data.serial_no || "",
             result: result,
           },
           ...prev,
@@ -1294,22 +1392,18 @@ function App() {
       playSound("ng");
       triggerFlash("ng");
       setStatus("NG");
-      setAlertMsg("❌ Server Error");
-      setTimeout(() => setAlertMsg(""), 2000);
+      setAlertMsg("❌ Server Error / Server se connect nahi ho raha");
+      setTimeout(() => setAlertMsg(""), 2500);
     } finally {
       setTimeout(() => {
-        if (scanBoxRef.current) {
-          scanBoxRef.current.classList.remove("active");
-        }
+        if (scanBoxRef.current) scanBoxRef.current.classList.remove("active");
       }, 150);
-
       if (inputRef.current) inputRef.current.value = "";
       processingRef.current = false;
       focusInput();
     }
   };
 
-  /* ---------- CLEANUP ---------- */
   useEffect(() => {
     return () => {
       clearTimeout(scanTimerRef.current);
@@ -1317,64 +1411,67 @@ function App() {
     };
   }, []);
 
-  /* ---------- DERIVED UI ---------- */
-  const pct =
-    masterData && masterData.qty > 0
-      ? Math.round((scannedCount / masterData.qty) * 100)
-      : 0;
+  const pct = masterData && masterData.qty > 0
+    ? Math.round((scannedCount / masterData.qty) * 100)
+    : 0;
 
-  const modeLabel = completeModal
-    ? "Complete"
-    : masterData
-    ? "Part Scan"
-    : "Master Scan";
-
-  const modeClass = completeModal
-    ? "complete"
-    : masterData
-    ? "part"
-    : "master";
-
+  const modeLabel = completeModal ? "Complete" : masterData ? "Part Scan" : "Master Scan";
+  const modeClass = completeModal ? "complete" : masterData ? "part" : "master";
   const statusClass = status;
 
-  /* =====================================================
-     RENDER
-  ===================================================== */
   return (
     <div className="scan-page">
-      {/* FLASH LAYER */}
-      <div
-        className={`flash-layer ${flash || ""} ${flash ? "active" : ""}`}
-      />
+      <div className={`flash-layer ${flash || ""} ${flash ? "active" : ""}`} />
 
-      {/* HEADER */}
       <header className="scan-header">
         <img src={logo} alt="logo" className="logo" />
+
+        <div className="part-selector">
+          <label className="part-selector-label">
+            {masterData ? "🔒 Part" : "Part No"}
+          </label>
+          <select
+            className="part-select"
+            value={selectedPart}
+            onChange={(e) => setSelectedPart(e.target.value)}
+            disabled={!!masterData || optionsLoading}
+            title={
+              masterData
+                ? "Reset master to change part"
+                : "Select part before scanning master"
+            }
+          >
+            <option value="">
+              {optionsLoading ? "Loading..." : "— Select Part —"}
+            </option>
+            {partOptions.map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+          {masterData && <span className="part-lock-note">🔒 Locked</span>}
+        </div>
+
         <a href="./dashboard">
           <p>📊 Dashboard</p>
         </a>
       </header>
 
-      {/* ALERT */}
       {alertMsg && <div className="scan-alert">{alertMsg}</div>}
 
-      {/* TITLE */}
       <h1 className="scan-title">
         Scan Station
         <span className={`mode-pill ${modeClass}`}>● {modeLabel}</span>
       </h1>
 
-      {/* GRID */}
       <div className="scan-grid">
-        {/* LEFT */}
         <div className="scan-left">
-          {/* Machine image with halo */}
           <div className={`machine-card ${statusClass}`}>
             <div className="machine-halo" />
             <img src={images} alt="machine" />
           </div>
 
-          {/* Scan card */}
           <div className="scan-card">
             <div className={`scan-status-pill ${statusClass}`}>
               <span className="dot" />
@@ -1383,7 +1480,7 @@ function App() {
 
             <p className="scan-instruction">
               {!masterData
-                ? "🔵 Step 1 — Scan master barcode to begin"
+                ? "🔵 Step 1 — Select part from dropdown, then scan master barcode"
                 : "🟢 Step 2 — Scan each part"}
             </p>
 
@@ -1392,7 +1489,6 @@ function App() {
               <div className="label">Scan</div>
             </div>
 
-            {/* Hidden textarea — required for multi-line MSIL barcode */}
             <textarea
               ref={inputRef}
               className="hidden-input"
@@ -1405,31 +1501,31 @@ function App() {
           </div>
         </div>
 
-        {/* RIGHT */}
         <div className="scan-right">
           {masterData ? (
             <>
-              {/* Progress */}
               <div className="progress-card">
-                <ProgressRing
-                  current={scannedCount}
-                  target={masterData.qty}
-                />
+                <ProgressRing current={scannedCount} target={masterData.qty} />
                 <div className="pct-label">{pct}% COMPLETE</div>
               </div>
 
-              {/* Master info */}
               <div className="info-card">
                 <h3>Scanned Details</h3>
-
                 <div className="info-row">
                   <span className="key">Bin No</span>
                   <span className="val">{masterData.bin_no}</span>
                 </div>
                 <div className="info-row">
-                  <span className="key">Part</span>
+                  <span className="key">Master Part</span>
                   <span className="val">{masterData.part}</span>
                 </div>
+                {masterData.allowed_scan_part &&
+                  masterData.allowed_scan_part !== masterData.part && (
+                    <div className="info-row">
+                      <span className="key">Scan Part</span>
+                      <span className="val ok">{masterData.allowed_scan_part}</span>
+                    </div>
+                  )}
                 <div className="info-row">
                   <span className="key">Part Name</span>
                   <span className="val">{masterData.part_name}</span>
@@ -1456,19 +1552,18 @@ function App() {
                 </div>
               </div>
 
-              {/* Recent scans */}
               {scans.length > 0 && (
                 <div className="recent-card">
                   <h3>Recent Scans</h3>
                   <ul className="recent-list">
                     {scans.slice(0, 5).map((s, i) => (
                       <li className="recent-item" key={i}>
-                        <span className="part">{s.part}</span>
+                        <span className="part">
+                          {s.serial ? `${s.serial} — ${s.part}` : s.part}
+                        </span>
                         <span className="time">{s.time}</span>
                         <span
-                          className={`badge ${
-                            s.result === "OK" ? "ok" : "ng"
-                          }`}
+                          className={`badge ${s.result === "OK" ? "ok" : "ng"}`}
                         >
                           {s.result}
                         </span>
@@ -1481,13 +1576,16 @@ function App() {
           ) : (
             <div className="empty-state">
               <div className="big">📦</div>
-              <p>Scan a master barcode to begin</p>
+              <p>
+                {selectedPart
+                  ? `Ready for master scan (${selectedPart})`
+                  : "Select a part from dropdown to begin"}
+              </p>
             </div>
           )}
         </div>
       </div>
 
-      {/* SCAN LOG TABLE */}
       {scans.length > 0 && (
         <div className="table-card">
           <h3>Scan Log</h3>
@@ -1496,6 +1594,7 @@ function App() {
               <thead>
                 <tr>
                   <th>Time</th>
+                  <th>Serial No</th>
                   <th>Part No</th>
                   <th>Result</th>
                 </tr>
@@ -1504,12 +1603,11 @@ function App() {
                 {scans.map((s, i) => (
                   <tr key={i}>
                     <td>{s.time}</td>
+                    <td>{s.serial || "—"}</td>
                     <td>{s.part}</td>
                     <td>
                       <span
-                        className={`badge ${
-                          s.result === "OK" ? "ok" : "ng"
-                        }`}
+                        className={`badge ${s.result === "OK" ? "ok" : "ng"}`}
                       >
                         {s.result}
                       </span>
@@ -1522,14 +1620,12 @@ function App() {
         </div>
       )}
 
-      {/* COMPLETE MODAL */}
       {completeModal && masterData && (
         <div className="complete-overlay">
           <div className="complete-card">
             <div className="check">✅</div>
             <h2>Bin Complete!</h2>
             <p>Label has been sent to the printer</p>
-
             <div className="mini-info">
               <span>
                 <b>Bin:</b> {masterData.bin_no}
@@ -1541,10 +1637,7 @@ function App() {
                 <b>Qty:</b> {masterData.qty}
               </span>
             </div>
-
-            <div className="countdown">
-              Resetting in {countdown}s…
-            </div>
+            <div className="countdown">Resetting in {countdown}s…</div>
           </div>
         </div>
       )}
