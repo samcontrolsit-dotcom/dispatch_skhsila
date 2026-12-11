@@ -328,7 +328,6 @@
 
 
 
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from openpyxl import Workbook, load_workbook
@@ -422,7 +421,6 @@ current_allowed_part = None
 required_qty = 0
 scanned_qty = 0
 
-# ✅ Dict: {(part, serial): datetime} — for 24h session tracking
 scanned_serials = {}
 
 
@@ -540,28 +538,66 @@ def open_excel():
 
 
 # ============================================================
-# ZEBRA PRINTING
+# ZEBRA PRINTING (with serial numbers)
+# ============================================================
+# ============================================================
+# ZEBRA PRINTING (big QR, bigger fonts, tight spacing, shifted down 2px)
 # ============================================================
 
-def generate_qr_and_print(bin_no, part_no, qty):
+def generate_qr_and_print(bin_no, part_no, qty, serials=None):
     try:
         printer_name = "ZDesigner ZD230-203dpi ZPL"
 
+        if serials is None:
+            serials = []
+
+        serial_text = ", ".join(str(s) for s in serials if s)
+
+        # Wrap serials into lines of ~32 chars
+        serial_lines = []
+        if serial_text:
+            words = serial_text.split(", ")
+            current_line = ""
+            for word in words:
+                if len(current_line) + len(word) + 2 <= 32:
+                    if current_line:
+                        current_line += ", " + word
+                    else:
+                        current_line = word
+                else:
+                    if current_line:
+                        serial_lines.append(current_line)
+                    current_line = word
+            if current_line:
+                serial_lines.append(current_line)
+        else:
+            serial_lines = ["(no serials)"]
+
+        # ✅ Everything shifted +2px down
+        serial_zpl = ""
+        y_pos = 132          # was 130 → +2
+        line_height = 20
+        for line in serial_lines:
+            serial_zpl += f"^CF0,20\n^FO20,{y_pos}^FD{line}^FS\n"
+            y_pos += line_height
+
+        label_length = y_pos + 12
+
         zpl = f"""
 ^XA
-^MD30
+^MD20
 ^PR2
 ^PW480
-^LL160
+^LL{label_length}
 ^CF0,25
-^FO20,15^FDPart:^FS
-^CF0,30
-^FO20,40^FD{part_no}^FS
-^CF0,22
-^FO20,75^FDSKH SILA INDIA PVT LTD^FS
-^CF0,20
-^FO20,105^FDDate: {datetime.now().strftime('%d-%m-%Y')}^FS
-^FO330,25^BQN,2,3
+^FO20,10^FDBin No: {bin_no}^FS
+^CF0,27
+^FO20,36^FD{part_no}^FS
+^CF0,23
+^FO20,68^FDSKH SILA INDIA PVT LTD^FS
+^CF0,21
+^FO20,94^FDDate: {datetime.now().strftime('%d-%m-%Y')}^FS
+{serial_zpl}^FO310,17^BQN,2,4
 ^FDLA,{bin_no}|{part_no}|{qty}^FS
 ^XZ
 """
@@ -581,13 +617,15 @@ def generate_qr_and_print(bin_no, part_no, qty):
             win32print.ClosePrinter(printer)
 
         print("✅ LABEL PRINTED SUCCESSFULLY")
+        print(f"   Bin: {bin_no}")
+        print(f"   Part: {part_no}")
+        print(f"   Serials: {serial_text}")
         return True
 
     except Exception as e:
         print("❌ PRINT ERROR:", str(e))
         traceback.print_exc()
         return False
-
 
 # ============================================================
 # PART OPTIONS (from PartMaster sheet)
@@ -647,18 +685,13 @@ def scan_master(barcode: str, selected_part: str = ""):
 
         idx = 0
 
-        # 1. Bin No (13)
         bin_no = clean_data[idx : idx+13]
         idx += 13
 
-        # 2. Part No (15)
         part_no = clean_data[idx : idx+15]
         idx += 15
 
-        # =========================================================
-        # CHECK 1: DROPDOWN VALIDATION
-        # =========================================================
-
+        # DROPDOWN VALIDATION
         if not selected_part or not selected_part.strip():
             wb.close()
             return {
@@ -681,11 +714,8 @@ def scan_master(barcode: str, selected_part: str = ""):
                 "scanned_part": part_no
             }
 
-        # =========================================================
-        # CHECK 2: PART MAPPING (Master Part → Allowed Scan Part)
-        # =========================================================
-
-        allowed_scan_part = part_no   # default = master part
+        # PART MAPPING
+        allowed_scan_part = part_no
 
         if "PartMapping" in wb.sheetnames:
             map_sheet = wb["PartMapping"]
@@ -699,32 +729,25 @@ def scan_master(barcode: str, selected_part: str = ""):
                     print(f"✅ MAPPING FOUND — {part_no} → {allowed_scan_part}")
                     break
 
-        # Continue existing logic
-        # 3. Qty (1)
         qty_str = clean_data[idx : idx+1]
         required_qty = int(qty_str) if qty_str.isdigit() else 1
         idx += 1
 
-        # 4. Part Name (22)
         part_name_raw = clean_data[idx : idx+22]
         idx += 22
         part_name = "LEVER ASSY,GEAR SHF CONT" if "LEVERASSY" in part_name_raw else part_name_raw
 
         idx -= 1
 
-        # 5. Bin No 2 (13)
         bin_no_2 = clean_data[idx : idx+13]
         idx += 13
 
-        # 6. Supply Date (8)
         supply_date = clean_data[idx : idx+8]
         idx += 8
 
-        # 7. Invoice No (12)
         invoice_no = clean_data[idx : idx+12]
         idx += 12
 
-        # 8. Supply Qty (dynamic via S399)
         s399_idx = clean_data.find("S399", idx)
         if s399_idx != -1:
             supply_qty = clean_data[idx : s399_idx]
@@ -732,41 +755,31 @@ def scan_master(barcode: str, selected_part: str = ""):
         else:
             supply_qty = ""
 
-        # 9. Vendor Code
         vendor_code = clean_data[idx : idx+4]
         idx += 4
 
-        # 10. Schedule No (15)
         schedule_no = clean_data[idx : idx+15]
         idx += 15
 
-        # 11. Unload Loc (5)
         unload_loc = clean_data[idx : idx+5]
         idx += 5
 
-        # 12. Bin No 3 (5)
         bin_no_3 = clean_data[idx : idx+5]
         idx += 5
 
-        # 13. Company Name (28)
         company_name = clean_data[idx : idx+28]
         idx += 28
 
-        # 14. Location
         location = "MSIL - Manesar"
 
-        # 15. Supply Date Time
         dt_match = re.search(r'(\d{2}/\d{2}/\d{4}\d{2}:\d{2}(?:AM|PM))', clean_data)
         supply_datetime = dt_match.group(1) if dt_match else ""
 
-        # 16. Packing Code
         pack_match = re.search(r'(C\d{3})', clean_data)
         packing_code = pack_match.group(1) if pack_match else ""
 
-        # 17. No (A74)
         no_val = "A74" if "A74" in clean_data else ""
 
-        # 18. Short Code
         short_code = ""
         if packing_code:
             after_pack = clean_data[clean_data.find(packing_code)+len(packing_code):]
@@ -795,7 +808,7 @@ def scan_master(barcode: str, selected_part: str = ""):
         current_part = part_no
         current_allowed_part = allowed_scan_part
         scanned_qty = 0
-        scanned_serials = {}   # ✅ Reset dict
+        scanned_serials = {}
 
         now = datetime.now()
         scan_date = now.strftime("%Y-%m-%d")
@@ -833,7 +846,7 @@ def scan_master(barcode: str, selected_part: str = ""):
 
 
 # ============================================================
-# PART SCAN (24-hour rolling duplicate check)
+# PART SCAN (24-hour rolling duplicate check + serials in print)
 # ============================================================
 
 @app.get("/scan-part")
@@ -898,26 +911,18 @@ def scan_part(barcode: str):
         duplicate_serial = ""
         duplicate_info = ""
 
-        # Compare against ALLOWED scan part
         expected_part = current_allowed_part if current_allowed_part else current_part
 
         if clean(expected_part) != clean(scanned_part):
             result = "NG"
             reason = "Part Mismatch"
-
         else:
-            # =========================================================
-            # ✅ 24-HOUR ROLLING DUPLICATE CHECK
-            # Duplicate = same part + same serial WITHIN LAST 24 HOURS
-            # Same combo after 24 hours = VALID (new scan allowed)
-            # =========================================================
-
+            # 24-HOUR ROLLING DUPLICATE CHECK
             is_duplicate = False
             dup_source = ""
 
             cutoff_time = now - timedelta(hours=24)
 
-            # Check 1: Current session (in-memory dict with timestamps)
             serial_key = (clean(scanned_part), clean(serial_no))
 
             if serial_key in scanned_serials:
@@ -927,7 +932,6 @@ def scan_part(barcode: str):
                     dup_source = f"current session ({session_time.strftime('%Y-%m-%d %H:%M:%S')})"
                     duplicate_info = f"Session scan at {session_time.strftime('%H:%M:%S')}"
 
-            # Check 2: Excel OK sheet (persistent, 24h filter)
             if not is_duplicate:
                 for ok_row in ok_sheet.iter_rows(min_row=2, values_only=True):
                     if not ok_row or len(ok_row) < 9:
@@ -949,7 +953,6 @@ def scan_part(barcode: str):
                                 "%Y-%m-%d %H:%M:%S"
                             )
                             if row_dt >= cutoff_time:
-                                # Within 24h → DUPLICATE
                                 is_duplicate = True
                                 dup_source = f"Bin {excel_bin} on {excel_date} {excel_time}"
                                 duplicate_info = (
@@ -973,16 +976,14 @@ def scan_part(barcode: str):
                 duplicate_serial = serial_no
                 print(f"❌ DUPLICATE (within 24h) — Part: {scanned_part}, Serial: {serial_no}")
 
-        # Save to ScanPart
         scanpart.append([
             current_date, current_time, current_master,
             vendor_code, no, scanned_part, barcode_date, serial_no, result
         ])
 
-        # OK
         if result == "OK":
             serial_key = (clean(scanned_part), clean(serial_no))
-            scanned_serials[serial_key] = now   # ✅ Store with timestamp
+            scanned_serials[serial_key] = now
 
             scanned_qty += 1
 
@@ -998,8 +999,12 @@ def scan_part(barcode: str):
                 wb.close()
 
                 print("\n✅ BIN COMPLETE —", current_master)
+
+                # ✅ Collect all serials from current session
+                session_serials = [serial for (part, serial) in scanned_serials.keys()]
+
                 print_success = generate_qr_and_print(
-                    current_master, current_part, required_qty
+                    current_master, current_part, required_qty, session_serials
                 )
 
                 return {
@@ -1010,8 +1015,6 @@ def scan_part(barcode: str):
                     "part": scanned_part,
                     "serial_no": serial_no
                 }
-
-        # NG
         else:
             ng_sheet.append([
                 current_date, current_time, current_master,
@@ -1154,15 +1157,34 @@ def search(
 
 
 # ============================================================
-# PRINT LABEL API
+# PRINT LABEL API (with serials from Excel)
 # ============================================================
 
 @app.get("/print-label")
 def print_label(bin_no: str, part_no: str, qty: int):
     try:
-        success = generate_qr_and_print(bin_no, part_no, qty)
+        # ✅ Fetch serials from Excel OK sheet
+        ensure_excel()
+        wb = open_excel()
+        ok_sheet = wb["OK"]
+
+        serials = []
+        for row in ok_sheet.iter_rows(min_row=2, values_only=True):
+            if not row or len(row) < 9:
+                continue
+            row_bin = str(row[2]).strip() if row[2] else ""
+            row_part = str(row[5]).strip() if row[5] else ""
+            row_serial = str(row[7]).strip() if row[7] else ""
+
+            if clean(row_bin) == clean(bin_no) and clean(row_part) == clean(part_no):
+                if row_serial:
+                    serials.append(row_serial)
+
+        wb.close()
+
+        success = generate_qr_and_print(bin_no, part_no, qty, serials)
         if success:
-            return {"success": True, "status": "printed"}
+            return {"success": True, "status": "printed", "serial_count": len(serials)}
         return {"success": False, "status": "print failed"}
     except Exception as e:
         print("❌ PRINT API ERROR:", str(e))
